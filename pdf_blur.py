@@ -9,11 +9,18 @@
   方向键   微调选中的码 (Shift 加速)
   PageUp / PageDown  翻页        Ctrl+滚轮  缩放
   Ctrl+O 打开   Ctrl+S 保存
+
+重新调整: 保存时会把码的位置和模糊程度存到本工具文件夹下的「打码配置」里。
+之后打开原始 PDF 或 "_打码.pdf", 或者点「加载配置」, 一键恢复所有码, 拉滑块后重新保存即可。
+  Ctrl+L 加载打码配置
 """
 import copy
+import hashlib
+import json
 import os
 import sys
 import tempfile
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -26,6 +33,8 @@ MAX_STRENGTH = 30
 EXPORT_ZOOM = 4.0          # 保存时码区域的渲染倍率 (4 = 288 dpi)
 HANDLE = 6                 # 调整大小的边角感应范围 (像素)
 MIN_BOX_PX = 4
+META_KEY = "PDFBlurData"   # 输出 PDF 目录对象里记录打码信息的键
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "打码配置")
 
 
 # --------------------------------------------------------------------------- 模糊算法
@@ -49,6 +58,103 @@ def block_size(ref_pt, strength):
     return ref_pt * strength * 0.025
 
 
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    try:
+        with open(path, "rb") as f:
+            return sha256_bytes(f.read())
+    except OSError:
+        return None
+
+
+def read_meta(doc):
+    """读取打码 PDF 里记录的打码信息, 没有则返回 None。"""
+    try:
+        t, v = doc.xref_get_key(doc.pdf_catalog(), META_KEY)
+        if t == "string":
+            meta = json.loads(v)
+            if isinstance(meta, dict) and meta.get("src_sha256"):
+                return meta
+    except Exception:
+        pass
+    return None
+
+
+def list_configs():
+    """返回打码配置文件夹里的全部配置 [(文件路径, 配置)], 最新的在前。"""
+    out = []
+    if os.path.isdir(CONFIG_DIR):
+        for fn in os.listdir(CONFIG_DIR):
+            if fn.lower().endswith(".json"):
+                cfg = read_config(os.path.join(CONFIG_DIR, fn))
+                if cfg:
+                    out.append((os.path.join(CONFIG_DIR, fn), cfg))
+    out.sort(key=lambda x: x[1].get("time", 0), reverse=True)
+    return out
+
+
+def read_config(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict) and cfg.get("src_sha256"):
+            return cfg
+    except Exception:
+        pass
+    return None
+
+
+def find_config(sha):
+    for path, cfg in list_configs():
+        if cfg.get("src_sha256") == sha:
+            return cfg
+    return None
+
+
+def find_config_by_name(name):
+    """按原文件名找配置 (PDF 改过几个字重新导出后, 指纹变了但文件名通常不变), 取最新的一个。"""
+    key = os.path.normcase(name)
+    for path, cfg in list_configs():
+        if os.path.normcase(cfg.get("src_name") or "") == key:
+            return cfg
+    return None
+
+
+def cfg_summary(cfg):
+    n = sum(len(v) for v in (cfg.get("boxes") or {}).values())
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfg["time"])) if cfg.get("time") else "未知"
+    return f"原文件「{cfg.get('src_name')}」, {n} 处码, 模糊程度 {cfg.get('strength')}, 保存于 {when}"
+
+
+def write_config(cfg):
+    """每个原始 PDF 一个配置文件: 打码配置/<原文件名>_<指纹前8位>.json"""
+    stem = os.path.splitext(cfg.get("src_name") or "pdf")[0]
+    stem = "".join("_" if c in '\\/:*?"<>|' else c for c in stem)[:60]
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    path = os.path.join(CONFIG_DIR, f"{stem}_{cfg['src_sha256'][:8]}.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    return path
+
+
+def boxes_to_json(boxes):
+    return {str(p): [[round(v, 3) for v in r] for r in rs] for p, rs in boxes.items() if rs}
+
+
+def boxes_from_json(d, page_count):
+    out = {}
+    for p, rs in (d or {}).items():
+        p = int(p)
+        if 0 <= p < page_count:
+            out[p] = [[float(v) for v in r[:4]] for r in rs if len(r) >= 4]
+    return out
+
+
 def norm_rect(x0, y0, x1, y1):
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
 
@@ -60,6 +166,8 @@ class App:
         self.doc = None
         self.pdf_bytes = None
         self.pdf_path = None
+        self.src_sha = None
+        self.output_path = None    # 上次保存/打开的打码文件, 作为保存的默认位置
         self.page_no = 0
         self.zoom = 1.0
         self.fit_width = True
@@ -93,6 +201,7 @@ class App:
 
         ttk.Button(bar, text="打开 PDF", width=8, command=self.open_pdf).pack(side=tk.LEFT)
         ttk.Button(bar, text="保存", width=5, command=self.save_pdf).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(bar, text="加载配置", width=8, command=self.load_config).pack(side=tk.LEFT, padx=(4, 0))
         self._sep(bar)
 
         self.btn_draw = ttk.Button(bar, text="框选 (B)", width=8, command=lambda: self.set_tool("draw"))
@@ -180,6 +289,7 @@ class App:
         r.bind("<Control-a>", k(lambda e: self.select_all()))
         r.bind("<Control-o>", lambda e: self.open_pdf())
         r.bind("<Control-s>", lambda e: self.save_pdf())
+        r.bind("<Control-l>", lambda e: self.load_config())
         r.bind("<Prior>", k(lambda e: self.goto_page(self.page_no - 1)))
         r.bind("<Next>", k(lambda e: self.goto_page(self.page_no + 1)))
         for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
@@ -191,33 +301,167 @@ class App:
         if not self._confirm_discard():
             return
         if not path:
-            path = filedialog.askopenfilename(title="选择要打码的 PDF",
+            path = filedialog.askopenfilename(title="选择要打码的 PDF (原始文件或打码后的文件都可以)",
                                               filetypes=[("PDF 文件", "*.pdf"), ("所有文件", "*.*")])
         if not path:
             return
+        loaded = self._load(path)
+        if not loaded:
+            return
+        doc, data, password = loaded
+        meta = read_meta(doc)
+        if meta:
+            # 打开的是打码后的文件: 找回原始 PDF, 用配置恢复所有码
+            cfg = find_config(meta["src_sha256"]) or meta
+            orig = self._find_original(cfg, os.path.dirname(path), exclude=path)
+            orig_loaded = self._load_original(orig, doc.page_count) if orig else None
+            if orig_loaded:
+                self._set_doc(orig, *orig_loaded, cfg=cfg, output_path=path)
+            else:
+                messagebox.showwarning(
+                    APP_NAME, "没有找到原始 PDF, 将直接打开这个已打码的文件。\n"
+                              "可以继续加新的码, 但之前的码已经无法调整。")
+                self._set_doc(path, doc, data, password)
+            return
+        # 打开的是原始文件: 有配置就一键加载
+        cfg = find_config(sha256_bytes(data))
+        if cfg and cfg.get("boxes"):
+            if not messagebox.askyesno(APP_NAME, f"找到这个 PDF 的打码配置:\n{cfg_summary(cfg)}\n\n加载吗?"):
+                cfg = None
+            self._set_doc(path, doc, data, password, cfg=cfg)
+            return
+        self._set_doc(path, doc, data, password)
+        # 没有完全匹配的配置, 但有同名文件的配置 (PDF 可能改过几个字重新导出了)
+        cfg = find_config_by_name(os.path.basename(path))
+        if cfg and cfg.get("boxes") and messagebox.askyesno(
+                APP_NAME, f"找到同名文件的打码配置:\n{cfg_summary(cfg)}\n\n"
+                          f"⚠ 当前 PDF 和当初打码用的不是同一个文件 (可能被修改过),\n"
+                          f"码会按原来的位置套用, 请检查位置是否对得上。\n\n加载吗?"):
+            self._apply_cfg(cfg, foreign=True)
+
+    def load_config(self):
+        """「加载配置」按钮: 选择一个打码配置。
+        已打开 PDF 时直接套用到当前 PDF (不是原始文件时提醒); 没打开时自动打开配置对应的原始 PDF。"""
+        cp = filedialog.askopenfilename(title="选择打码配置", initialdir=CONFIG_DIR if os.path.isdir(CONFIG_DIR) else None,
+                                        filetypes=[("打码配置", "*.json")])
+        if not cp:
+            return
+        cfg = read_config(cp)
+        if not cfg:
+            messagebox.showerror(APP_NAME, "这不是有效的打码配置文件。")
+            return
+        if self.doc:
+            if self.src_sha == cfg["src_sha256"]:   # 当前打开的就是原始 PDF
+                self._apply_cfg(cfg)
+                return
+            pages = (cfg.get("boxes") or {}).keys()
+            extra = ""
+            if pages and max(int(p) for p in pages) >= self.doc.page_count:
+                extra = f"\n当前 PDF 只有 {self.doc.page_count} 页, 超出页数的码会被忽略。"
+            if messagebox.askyesno(
+                    APP_NAME, f"⚠ 当前 PDF 不是这个配置的原始文件 (可能被修改过)。\n\n"
+                              f"配置: {cfg_summary(cfg)}\n\n"
+                              f"码会按原来的位置套用到当前 PDF, 请检查位置是否对得上。{extra}\n\n仍然应用吗?"):
+                self._apply_cfg(cfg, foreign=True)
+            return
+        orig = self._find_original(cfg, os.path.dirname(cfg.get("src_path") or cp))
+        loaded = self._load_original(orig, None) if orig else None
+        if loaded:
+            self._set_doc(orig, *loaded, cfg=cfg, output_path=cfg.get("output"))
+
+    def _set_doc(self, path, doc, data, password, cfg=None, output_path=None):
+        self.dirty = False
+        self.doc, self.pdf_bytes, self.pdf_path, self.pdf_password = doc, data, path, password
+        self.src_sha = sha256_bytes(data)
+        self.output_path = output_path
+        self.boxes, self.selected = {}, set()
+        self._spans = {}
+        self.undo_stack, self.redo_stack = [], []
+        self.page_no = 0
+        self.fit_width = True
+        self.lbl_pages.config(text=f"/ {doc.page_count}")
+        if cfg:
+            self._apply_cfg(cfg, render=False)
+        if output_path:
+            self.output_path = output_path
+        self._update_title()
+        self.render_page()
+
+    def _apply_cfg(self, cfg, render=True, foreign=False):
+        """把配置里的码套用到当前 PDF。foreign=True 表示当前 PDF 不是配置的原始文件。"""
+        if render:
+            self._push_undo()   # 套用配置可以撤销
+        boxes = {}
+        for pno, rects in boxes_from_json(cfg.get("boxes"), self.doc.page_count).items():
+            pr = self.doc[pno].rect   # 页面尺寸变了的话, 裁到页面范围内
+            rs = [[max(0, r[0]), max(0, r[1]), min(pr.width, r[2]), min(pr.height, r[3])] for r in rects]
+            rs = [r for r in rs if r[2] - r[0] > 0.5 and r[3] - r[1] > 0.5]
+            if rs:
+                boxes[pno] = rs
+        self.boxes = boxes
+        self.selected = set()
+        if cfg.get("strength"):
+            self.strength_var.set(max(1, min(MAX_STRENGTH, int(cfg["strength"]))))
+            self.lbl_strength.config(text=str(self.strength()))
+        # 默认保存位置: 原始文件 -> 上次的输出; 套用到其它 PDF 时, 文件名相同才沿用
+        if cfg.get("output") and (not foreign or os.path.normcase(cfg.get("src_name") or "")
+                                  == os.path.normcase(os.path.basename(self.pdf_path))):
+            self.output_path = cfg["output"]
+        if foreign:
+            self._mark_dirty()
+        if render:
+            self.redraw_boxes()
+        n = sum(len(v) for v in self.boxes.values())
+        tip = "  (⚠ 不是原始 PDF, 请检查码的位置)" if foreign else ""
+        self.status.config(text=f"已加载打码配置: {n} 处码, 模糊程度 {self.strength()}。"
+                                f"拖动滑块调整后 Ctrl+S 保存即可。{tip}")
+
+    def _load_original(self, orig, page_count):
+        loaded = self._load(orig)
+        if loaded and page_count is not None and loaded[0].page_count != page_count:
+            messagebox.showerror(APP_NAME, "所选原始 PDF 的页数和打码文件不一致, 无法恢复。")
+            return None
+        return loaded
+
+    def _load(self, path):
+        """读取 PDF 文件, 返回 (doc, bytes, password) 或 None。"""
         try:
             with open(path, "rb") as f:
                 data = f.read()
             doc = fitz.open(stream=data, filetype="pdf")
         except Exception as ex:
-            messagebox.showerror(APP_NAME, f"无法打开文件:\n{ex}")
-            return
+            messagebox.showerror(APP_NAME, f"无法打开文件:\n{path}\n{ex}")
+            return None
         password = None
         if doc.needs_pass:
-            password = simpledialog.askstring(APP_NAME, "该 PDF 需要密码:", show="*", parent=self.root)
+            password = simpledialog.askstring(APP_NAME, f"{os.path.basename(path)} 需要密码:",
+                                              show="*", parent=self.root)
             if not password or not doc.authenticate(password):
                 messagebox.showerror(APP_NAME, "密码错误")
-                return
-        self.doc, self.pdf_bytes, self.pdf_path, self.pdf_password = doc, data, path, password
-        self.boxes, self.selected = {}, set()
-        self._spans = {}
-        self.undo_stack, self.redo_stack = [], []
-        self.dirty = False
-        self.page_no = 0
-        self.fit_width = True
-        self.lbl_pages.config(text=f"/ {doc.page_count}")
-        self._update_title()
-        self.render_page()
+                return None
+        return doc, data, password
+
+    def _find_original(self, cfg, search_dir, exclude=None):
+        """找到配置对应的原始 PDF: 配置里记录的路径 -> 同一文件夹同名文件 -> 让用户选择。"""
+        sha, name = cfg["src_sha256"], cfg.get("src_name") or ""
+        for cand in (cfg.get("src_path"), os.path.join(search_dir, name) if name else None):
+            if cand and os.path.isfile(cand) and cand != exclude and sha256_file(cand) == sha:
+                return cand
+        n = sum(len(v) for v in (cfg.get("boxes") or {}).values())
+        if not messagebox.askyesno(
+                APP_NAME, f"打码配置共 {n} 处码, 需要未打码的原始 PDF:\n「{name}」\n\n"
+                          f"在原来的位置没找到 (可能被移动或改名了), 现在手动选择吗?"):
+            return None
+        cand = filedialog.askopenfilename(title=f"选择原始 PDF: {name}", initialfile=name,
+                                          initialdir=search_dir if os.path.isdir(search_dir) else None,
+                                          filetypes=[("PDF 文件", "*.pdf"), ("所有文件", "*.*")])
+        if not cand:
+            return None
+        if sha256_file(cand) != sha:
+            if not messagebox.askyesno(APP_NAME, "所选文件和当初打码用的原始文件不一致 (可能被修改过),\n"
+                                                 "码的位置可能对不上。仍然使用吗?"):
+                return None
+        return cand
 
     def save_pdf(self):
         if not self.doc:
@@ -226,14 +470,20 @@ class App:
         if total == 0:
             if not messagebox.askyesno(APP_NAME, "还没有任何码, 仍然保存吗?"):
                 return
-        base, _ = os.path.splitext(self.pdf_path)
+        if self.output_path:
+            init_dir, init_file = os.path.split(self.output_path)
+        else:
+            base, _ = os.path.splitext(self.pdf_path)
+            init_dir, init_file = os.path.dirname(self.pdf_path), os.path.basename(base) + "_打码.pdf"
         out = filedialog.asksaveasfilename(
             title="保存打码后的 PDF", defaultextension=".pdf",
-            initialdir=os.path.dirname(self.pdf_path),
-            initialfile=os.path.basename(base) + "_打码.pdf",
+            initialdir=init_dir, initialfile=init_file,
             filetypes=[("PDF 文件", "*.pdf")])
         if not out:
             return
+        if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(self.pdf_path)):
+            if not messagebox.askyesno(APP_NAME, "这会覆盖原始 PDF!\n覆盖后原文就没了, 以后无法再调整模糊程度。\n确定覆盖吗?"):
+                return
         self.root.config(cursor="watch")
         self.status.config(text="正在保存...")
         self.root.update()
@@ -245,9 +495,19 @@ class App:
         finally:
             self.root.config(cursor="")
             self._update_status()
+        self.output_path = out
+        cfg_note = ""
+        try:
+            cp = write_config({"v": 1, "src_name": os.path.basename(self.pdf_path),
+                               "src_path": os.path.abspath(self.pdf_path), "src_sha256": self.src_sha,
+                               "output": os.path.abspath(out), "strength": self.strength(),
+                               "boxes": boxes_to_json(self.boxes), "time": time.time()})
+            cfg_note = f"\n\n打码配置: {cp}"
+        except Exception as ex:
+            cfg_note = f"\n\n(打码配置保存失败: {ex})"
         self.dirty = False
         self._update_title()
-        messagebox.showinfo(APP_NAME, f"已保存 ({total} 处打码):\n{out}")
+        messagebox.showinfo(APP_NAME, f"已保存 ({total} 处打码, 模糊程度 {self.strength()}):\n{out}{cfg_note}")
 
     def _export(self, out_path):
         doc = fitz.open(stream=self.pdf_bytes, filetype="pdf")
@@ -287,6 +547,11 @@ class App:
                 page.insert_image(ur, stream=tmp.read(), keep_proportion=False, overlay=True)
             if rot:
                 page.set_rotation(rot)
+
+        # 记录打码信息 (只有坐标/模糊程度/原文件名和指纹, 不含原文), 以便以后重新调整
+        meta = {"v": 1, "src_name": os.path.basename(self.pdf_path), "src_sha256": self.src_sha,
+                "strength": strength, "boxes": boxes_to_json(self.boxes)}
+        doc.xref_set_key(doc.pdf_catalog(), META_KEY, fitz.get_pdf_str(json.dumps(meta)))
 
         # 先写到临时文件再替换, 允许覆盖原文件
         d = os.path.dirname(os.path.abspath(out_path))
@@ -626,6 +891,8 @@ class App:
         v = self.strength()
         if self.lbl_strength.cget("text") != str(v):
             self.lbl_strength.config(text=str(v))
+            if self.doc and any(self.boxes.values()):
+                self._mark_dirty()
             self.redraw_boxes()
 
     def goto_page(self, n):
