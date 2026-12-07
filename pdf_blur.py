@@ -123,6 +123,59 @@ def find_config_by_name(name):
     return None
 
 
+def page_sig(page):
+    """页面文字指纹: 每行文字的短哈希集合 (不保存原文)。改几个字只影响个别行, 仍能认出是同一页。"""
+    try:
+        lines = []
+        for ln in page.get_text("text").splitlines():
+            ln = "".join(ln.split())
+            if len(ln) >= 2:
+                lines.append(hashlib.md5(ln.encode("utf-8")).hexdigest()[:8])
+        return sorted(set(lines))[:200]
+    except Exception:
+        return []
+
+
+def sig_similarity(a, b):
+    if not a or not b:
+        return 0.0
+    a, b = set(a), set(b)
+    return len(a & b) / len(a | b)
+
+
+def detect_offset(cfg_sigs, cur_sigs):
+    """根据文字指纹猜测页码偏移: 返回 (偏移量, 匹配页数, 参与比较的页数) 或 None。
+    cfg_sigs: {配置页码: 指纹}, cur_sigs: [当前 PDF 每页指纹]"""
+    pages = [p for p, sg in cfg_sigs.items() if sg]
+    if not pages:
+        return None
+    score = {}
+    for p in pages:
+        for q, cs in enumerate(cur_sigs):
+            sim = sig_similarity(cfg_sigs[p], cs)
+            if sim >= 0.3:
+                score[q - p] = score.get(q - p, 0) + sim
+    if not score:
+        return None
+    best = max(score, key=lambda d: (score[d], -abs(d)))
+    matched = sum(1 for p in pages if 0 <= p + best < len(cur_sigs)
+                  and sig_similarity(cfg_sigs[p], cur_sigs[p + best]) >= 0.3)
+    return best, matched, len(pages)
+
+
+def page_list_text(pages):
+    """[0,2,6,7,8] -> '1, 3, 7-9' (显示用, 1 开始)"""
+    pages = sorted(set(pages))
+    out, i = [], 0
+    while i < len(pages):
+        j = i
+        while j + 1 < len(pages) and pages[j + 1] == pages[j] + 1:
+            j += 1
+        out.append(str(pages[i] + 1) if i == j else f"{pages[i] + 1}-{pages[j] + 1}")
+        i = j + 1
+    return ", ".join(out)
+
+
 def cfg_summary(cfg):
     n = sum(len(v) for v in (cfg.get("boxes") or {}).values())
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfg["time"])) if cfg.get("time") else "未知"
@@ -159,6 +212,139 @@ def norm_rect(x0, y0, x1, y1):
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
 
 
+# --------------------------------------------------------------------------- 页码对应窗口
+class PageMapDialog:
+    """配置套用到页数不同的 PDF 时, 选择配置的哪些页对应到当前 PDF 的哪些页。"""
+
+    def __init__(self, parent, cfg, cfg_pages, cur_pages, detected, has_boxes):
+        self.result = None
+        self.boxed = sorted(int(p) for p, rs in (cfg.get("boxes") or {}).items() if rs)
+        self.M, self.N = cfg_pages, cur_pages
+        self.detected = detected
+
+        w = self.win = tk.Toplevel(parent)
+        w.title("套用打码配置 - 页码对应")
+        w.transient(parent)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=14)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(f, foreground="#c62828",
+                  text="⚠ 当前 PDF 不是这个配置的原始文件 (可能被修改过), 请确认页码对应关系。").pack(anchor=tk.W)
+        ttk.Label(f, justify=tk.LEFT, text=(
+            f"配置: {cfg_summary(cfg)}\n"
+            f"配置原文件共 {self.M} 页, 有码的页: 第 {page_list_text(self.boxed) or '无'} 页\n"
+            f"当前 PDF 共 {self.N} 页")).pack(anchor=tk.W, pady=(8, 10))
+
+        row = ttk.Frame(f)
+        row.pack(anchor=tk.W)
+        self.v_from, self.v_to, self.v_start = tk.IntVar(value=1), tk.IntVar(value=self.M), tk.IntVar(value=1)
+        ttk.Label(row, text="把配置的第").pack(side=tk.LEFT)
+        self._spin(row, self.v_from, self.M)
+        ttk.Label(row, text="页 到 第").pack(side=tk.LEFT)
+        self._spin(row, self.v_to, self.M)
+        ttk.Label(row, text="页,  应用到当前 PDF 的第").pack(side=tk.LEFT)
+        self._spin(row, self.v_start, self.N)
+        ttk.Label(row, text="页开始").pack(side=tk.LEFT)
+
+        row2 = ttk.Frame(f)
+        row2.pack(anchor=tk.W, fill=tk.X, pady=(8, 0))
+        if detected:
+            d, matched, total = detected
+            desc = "页码不变" if d == 0 else (f"整体往后 {d} 页" if d > 0 else f"整体往前 {-d} 页")
+            ttk.Label(row2, text=f"根据页面文字自动识别: {desc} (有码的 {total} 页中 {matched} 页匹配)").pack(side=tk.LEFT)
+            ttk.Button(row2, text="使用识别结果", command=self.use_detected).pack(side=tk.LEFT, padx=8)
+        else:
+            ttk.Label(row2, foreground="#777",
+                      text="无法根据文字自动识别页码 (旧配置或扫描件), 请手动填写。").pack(side=tk.LEFT)
+
+        ttk.Label(f, text="对应结果预览:").pack(anchor=tk.W, pady=(10, 2))
+        self.preview = tk.Text(f, width=64, height=9, relief=tk.SOLID, borderwidth=1,
+                               font=("Microsoft YaHei", 9))
+        self.preview.pack(fill=tk.X)
+
+        self.v_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, variable=self.v_keep,
+                        text="保留当前 PDF 上已有的码 (分段应用时勾选, 比如中间插入了新页)"
+                        ).pack(anchor=tk.W, pady=(8, 0))
+        if not has_boxes:
+            self.v_keep.set(False)
+
+        btns = ttk.Frame(f)
+        btns.pack(anchor=tk.E, pady=(12, 0))
+        ttk.Button(btns, text="应用", command=self.ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="取消", command=self.cancel).pack(side=tk.LEFT)
+
+        for v in (self.v_from, self.v_to, self.v_start):
+            v.trace_add("write", lambda *a: self.update_preview())
+        if detected:
+            self.use_detected()
+        self.update_preview()
+        w.bind("<Return>", lambda e: self.ok())
+        w.bind("<Escape>", lambda e: self.cancel())
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+
+    def _spin(self, parent, var, maximum):
+        ttk.Spinbox(parent, from_=1, to=max(1, maximum), textvariable=var, width=6,
+                    justify=tk.CENTER).pack(side=tk.LEFT, padx=4)
+
+    def use_detected(self):
+        d = self.detected[0]
+        first = max(1, 1 - d)                        # 配置里第一页能对应上的页
+        last = min(self.M, self.N - d)
+        self.v_from.set(first)
+        self.v_to.set(max(first, last))
+        self.v_start.set(first + d)
+
+    def _get(self, var, default):
+        try:
+            return int(var.get())
+        except (tk.TclError, ValueError):
+            return default
+
+    def mapping(self):
+        """返回 {配置页(0开始): 当前页(0开始)}, 只包含有码且落在当前 PDF 内的页。"""
+        a, b, st = self._get(self.v_from, 1), self._get(self.v_to, self.M), self._get(self.v_start, 1)
+        return {p: st - 1 + (p + 1 - a) for p in self.boxed
+                if a <= p + 1 <= b and 0 <= st - 1 + (p + 1 - a) < self.N}
+
+    def update_preview(self):
+        a, b, st = self._get(self.v_from, 1), self._get(self.v_to, self.M), self._get(self.v_start, 1)
+        m = self.mapping()
+        lines = []
+        for p in self.boxed:
+            if not (a <= p + 1 <= b):
+                lines.append(f"配置第 {p + 1} 页  →  不在所选范围, 跳过")
+            elif p in m:
+                lines.append(f"配置第 {p + 1} 页  →  当前第 {m[p] + 1} 页")
+            else:
+                lines.append(f"配置第 {p + 1} 页  →  超出当前 PDF 页数, 忽略")
+        if a > b:
+            lines.insert(0, "⚠ 起始页大于结束页")
+        self.preview.config(state=tk.NORMAL)
+        self.preview.delete("1.0", tk.END)
+        self.preview.insert("1.0", "\n".join(lines) or "(配置里没有码)")
+        self.preview.config(state=tk.DISABLED)
+
+    def ok(self):
+        m = self.mapping()
+        if not m:
+            messagebox.showwarning(APP_NAME, "按当前设置没有任何码会被应用, 请检查页码。", parent=self.win)
+            return
+        self.result = (m, self.v_keep.get())
+        self.win.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.win.destroy()
+
+    def show(self):
+        self.win.grab_set()
+        self.win.focus_set()
+        self.win.wait_window()
+        return self.result
+
+
 # --------------------------------------------------------------------------- 主程序
 class App:
     def __init__(self, root):
@@ -183,6 +369,7 @@ class App:
         self.box_tk = []           # 防止 PhotoImage 被回收
         self.drag = None           # 当前拖动状态
         self._spans = {}           # page_no -> [(Rect, 字号)]  用于让模糊程度跟随字号
+        self._sigs = {}            # page_no -> 页面文字指纹, 用于识别页码偏移
 
         self._build_ui()
         self._bind_keys()
@@ -334,10 +521,8 @@ class App:
         # 没有完全匹配的配置, 但有同名文件的配置 (PDF 可能改过几个字重新导出了)
         cfg = find_config_by_name(os.path.basename(path))
         if cfg and cfg.get("boxes") and messagebox.askyesno(
-                APP_NAME, f"找到同名文件的打码配置:\n{cfg_summary(cfg)}\n\n"
-                          f"⚠ 当前 PDF 和当初打码用的不是同一个文件 (可能被修改过),\n"
-                          f"码会按原来的位置套用, 请检查位置是否对得上。\n\n加载吗?"):
-            self._apply_cfg(cfg, foreign=True)
+                APP_NAME, f"找到同名文件的打码配置:\n{cfg_summary(cfg)}\n\n加载吗?"):
+            self._apply_foreign(cfg, confirmed=True)
 
     def load_config(self):
         """「加载配置」按钮: 选择一个打码配置。
@@ -354,20 +539,64 @@ class App:
             if self.src_sha == cfg["src_sha256"]:   # 当前打开的就是原始 PDF
                 self._apply_cfg(cfg)
                 return
-            pages = (cfg.get("boxes") or {}).keys()
-            extra = ""
-            if pages and max(int(p) for p in pages) >= self.doc.page_count:
-                extra = f"\n当前 PDF 只有 {self.doc.page_count} 页, 超出页数的码会被忽略。"
-            if messagebox.askyesno(
-                    APP_NAME, f"⚠ 当前 PDF 不是这个配置的原始文件 (可能被修改过)。\n\n"
-                              f"配置: {cfg_summary(cfg)}\n\n"
-                              f"码会按原来的位置套用到当前 PDF, 请检查位置是否对得上。{extra}\n\n仍然应用吗?"):
-                self._apply_cfg(cfg, foreign=True)
+            self._apply_foreign(cfg)
             return
         orig = self._find_original(cfg, os.path.dirname(cfg.get("src_path") or cp))
         loaded = self._load_original(orig, None) if orig else None
         if loaded:
             self._set_doc(orig, *loaded, cfg=cfg, output_path=cfg.get("output"))
+
+    def _apply_foreign(self, cfg, confirmed=False):
+        """把配置套用到非原始的 PDF。页数不同或识别出页码偏移时, 弹出页码对应窗口。"""
+        self.root.config(cursor="watch")
+        self.root.update()
+        try:
+            cfg_sigs, cfg_pages = self._cfg_page_info(cfg)
+            cur_sigs = [self.cur_sig(i) for i in range(self.doc.page_count)] if cfg_sigs else []
+            detected = detect_offset(cfg_sigs, cur_sigs) if cfg_sigs else None
+        finally:
+            self.root.config(cursor="")
+        if cfg_pages != self.doc.page_count or (detected and detected[0] != 0):
+            res = PageMapDialog(self.root, cfg, cfg_pages, self.doc.page_count, detected,
+                                any(self.boxes.values())).show()
+            if res:
+                self._apply_cfg(cfg, foreign=True, page_map=res[0], keep=res[1])
+            return
+        if confirmed or messagebox.askyesno(
+                APP_NAME, f"⚠ 当前 PDF 不是这个配置的原始文件 (可能被修改过)。\n\n"
+                          f"配置: {cfg_summary(cfg)}\n\n"
+                          f"码会按原来的位置套用到当前 PDF, 请检查位置是否对得上。\n\n仍然应用吗?"):
+            self._apply_cfg(cfg, foreign=True)
+
+    def cur_sig(self, pno):
+        if pno not in self._sigs:
+            self._sigs[pno] = page_sig(self.doc[pno])
+        return self._sigs[pno]
+
+    def _cfg_page_info(self, cfg):
+        """配置的 (每个有码页的文字指纹, 原文件页数)。
+        旧配置没有指纹时, 尝试从原始 PDF 或上次输出的打码 PDF 现算 (打码 PDF 只缺被码掉的字, 不影响识别)。"""
+        boxed = [int(p) for p, rs in (cfg.get("boxes") or {}).items() if rs]
+        sigs = {int(p): v for p, v in (cfg.get("page_sigs") or {}).items()}
+        pages = cfg.get("page_count")
+        if not sigs:
+            for cand in (cfg.get("src_path"), cfg.get("output")):
+                if not cand or not os.path.isfile(cand):
+                    continue
+                if cand == cfg.get("src_path") and sha256_file(cand) != cfg["src_sha256"]:
+                    continue   # 原文件已经被改过了, 不能用来识别
+                try:
+                    d = fitz.open(cand)
+                    if d.needs_pass:
+                        continue
+                    sigs = {p: page_sig(d[p]) for p in boxed if p < d.page_count}
+                    pages = pages or d.page_count
+                    break
+                except Exception:
+                    continue
+        if not pages:
+            pages = max(boxed) + 1 if boxed else 1
+        return sigs, pages
 
     def _set_doc(self, path, doc, data, password, cfg=None, output_path=None):
         self.dirty = False
@@ -376,6 +605,7 @@ class App:
         self.output_path = output_path
         self.boxes, self.selected = {}, set()
         self._spans = {}
+        self._sigs = {}
         self.undo_stack, self.redo_stack = [], []
         self.page_no = 0
         self.fit_width = True
@@ -387,18 +617,23 @@ class App:
         self._update_title()
         self.render_page()
 
-    def _apply_cfg(self, cfg, render=True, foreign=False):
-        """把配置里的码套用到当前 PDF。foreign=True 表示当前 PDF 不是配置的原始文件。"""
+    def _apply_cfg(self, cfg, render=True, foreign=False, page_map=None, keep=False):
+        """把配置里的码套用到当前 PDF。
+        foreign: 当前 PDF 不是配置的原始文件; page_map: {配置页: 当前页}; keep: 保留已有的码。"""
         if render:
             self._push_undo()   # 套用配置可以撤销
-        boxes = {}
-        for pno, rects in boxes_from_json(cfg.get("boxes"), self.doc.page_count).items():
-            pr = self.doc[pno].rect   # 页面尺寸变了的话, 裁到页面范围内
+        N = self.doc.page_count
+        boxes = copy.deepcopy(self.boxes) if keep else {}
+        for pno, rects in boxes_from_json(cfg.get("boxes"), 10 ** 9).items():
+            tno = page_map.get(pno) if page_map is not None else pno
+            if tno is None or not (0 <= tno < N):
+                continue
+            pr = self.doc[tno].rect   # 页面尺寸变了的话, 裁到页面范围内
             rs = [[max(0, r[0]), max(0, r[1]), min(pr.width, r[2]), min(pr.height, r[3])] for r in rects]
             rs = [r for r in rs if r[2] - r[0] > 0.5 and r[3] - r[1] > 0.5]
             if rs:
-                boxes[pno] = rs
-        self.boxes = boxes
+                boxes.setdefault(tno, []).extend(rs)
+        self.boxes = {p: rs for p, rs in boxes.items() if rs}
         self.selected = set()
         if cfg.get("strength"):
             self.strength_var.set(max(1, min(MAX_STRENGTH, int(cfg["strength"]))))
@@ -410,9 +645,15 @@ class App:
         if foreign:
             self._mark_dirty()
         if render:
-            self.redraw_boxes()
+            first = min(self.boxes) if self.boxes else self.page_no
+            if page_map and first != self.page_no:   # 跳到第一个有码的页
+                self.page_no = first
+                self.render_page()
+            else:
+                self.redraw_boxes()
         n = sum(len(v) for v in self.boxes.values())
-        tip = "  (⚠ 不是原始 PDF, 请检查码的位置)" if foreign else ""
+        tip = (f"  (⚠ 不是原始 PDF, 有码的页: 第 {page_list_text(self.boxes)} 页, 请检查码的位置)"
+               if foreign else "")
         self.status.config(text=f"已加载打码配置: {n} 处码, 模糊程度 {self.strength()}。"
                                 f"拖动滑块调整后 Ctrl+S 保存即可。{tip}")
 
@@ -501,7 +742,9 @@ class App:
             cp = write_config({"v": 1, "src_name": os.path.basename(self.pdf_path),
                                "src_path": os.path.abspath(self.pdf_path), "src_sha256": self.src_sha,
                                "output": os.path.abspath(out), "strength": self.strength(),
-                               "boxes": boxes_to_json(self.boxes), "time": time.time()})
+                               "boxes": boxes_to_json(self.boxes), "time": time.time(),
+                               "page_count": self.doc.page_count,
+                               "page_sigs": {str(p): self.cur_sig(p) for p, rs in self.boxes.items() if rs}})
             cfg_note = f"\n\n打码配置: {cp}"
         except Exception as ex:
             cfg_note = f"\n\n(打码配置保存失败: {ex})"
